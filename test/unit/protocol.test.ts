@@ -186,13 +186,16 @@ describe('JSON-RPC 2.0 over HTTP', () => {
       for (const method of ['GET', 'PUT', 'DELETE']) {
         const answer = await call(`${server.url}/jsonrpc`, 'ok', { method });
         assert.equal(answer.status, 405, method);
+        assert.equal(answer.body.error.code, -32602);
         assert.equal(answer.headers.get('allow'), 'POST');
       }
       for (const type of ['text/plain', 'application/json; charset=latin1', 'application/x-www-form-urlencoded']) {
         const answer = await call(`${server.url}/jsonrpc`, 'ok', { method: 'POST', body: '{}', headers: { 'content-type': type } });
         assert.equal(answer.status, 415, type);
+        assert.equal(answer.body.error.code, -32602);
       }
-      assert.equal((await post(rpc('bump'), { accept: 'text/html' })).status, 406);
+      const notAcceptable = await post(rpc('bump'), { accept: 'text/html' });
+      assert.deepEqual([notAcceptable.status, notAcceptable.body.error.code], [406, -32602]);
       assert.equal((await call(`${server.url}/jsonrpc/x`, 'ok', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } })).status, 404);
     });
 

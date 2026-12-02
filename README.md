@@ -91,7 +91,7 @@ message, ...fields }] }`), so a caller branches on `__typename`.
 | Body isn't valid UTF-8 JSON | -32700 |
 | Not a valid call (not an object, `jsonrpc` not `"2.0"`, `method` not a string, `id` not a string, number or null, `params` present but not an object or array); an empty batch; a batch over the cap | -32600 |
 | Unknown method | -32601 |
-| Params by position, a param the operation doesn't take, or bad input (malformed value, missing argument, a handler's `badInput`) | -32602 |
+| A request the surface can't take (HTTP 405, 406, 415, 413); params by position, a param the operation doesn't take, or bad input (malformed value, missing argument, a handler's `badInput`) | -32602 |
 | Not found: a well-formed ID that matches nothing, or a declared `NotFound` | -32004 |
 | A declared error in the payload | -32009 |
 | A role or scope not allowed | -32003 |
@@ -104,7 +104,7 @@ can't be known to be one); a valid notification that fails gets nothing.
 
 **HTTP.** JSON-RPC results and errors are `200`. Refusals before the body is
 read carry the HTTP status that names the reason and a JSON-RPC error body
-with a null id: the token check's (401 with `WWW-Authenticate: Bearer`; its
+with a null id (code -32602, bad input, for 405, 406, 415 and 413; -32600 for 404): the token check's (401 with `WWW-Authenticate: Bearer`; its
 bad-input and not-allowed refusals are 400 and 403; its failure 500), 404
 (any path but `/jsonrpc`), 405 with `Allow: POST`, 406 (an `Accept` that
 rules out JSON), 415 (not `application/json`, or a charset other than

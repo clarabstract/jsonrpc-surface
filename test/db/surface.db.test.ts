@@ -247,6 +247,7 @@ describe('the JSON-RPC surface', () => {
       const head = requestHead('POST', '/jsonrpc', { authorization: 'Bearer member', 'content-type': 'application/json', 'content-length': String(DEFAULT_MAX_REQUEST_BODY_SIZE + 1) });
       const result = await rawRequest(server.port, head, { body: 'x', bodyDelayMs: 1500 });
       assert.equal(result.status, 413);
+      assert.match(result.raw, /"code":-32602/);
       assert.ok(result.firstByteMs! < 1000);
     });
 
@@ -268,7 +269,8 @@ describe('the JSON-RPC surface', () => {
       const small = await serveSurface({ runner: await createRunner(db.connect(ROLES.service), logger), authenticate: auth.authenticate, logger, maxRequestBodySize: 64 });
       try {
         assert.equal((await rpcPost(small.url, 'member', rpc('shout', { text: 'ok' }, 1))).status, 200);
-        assert.equal((await rpcPost(small.url, 'member', rpc('shout', { text: 'x'.repeat(100) }, 1))).status, 413);
+        const big = await rpcPost(small.url, 'member', rpc('shout', { text: 'x'.repeat(100) }, 1));
+        assert.deepEqual([big.status, big.body.error.code], [413, -32602]);
       } finally {
         await small.close();
       }

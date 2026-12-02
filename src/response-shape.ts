@@ -131,11 +131,3 @@ function objectBody(shape: ObjectShape, value: unknown): Record<string, unknown>
   for (const [key, field] of shape.fields) out[key] = toBody(field, (value as Record<string, unknown>)[key]);
   return out;
 }
-
-/** The type names of the declared errors a payload shape can carry in its `errors` list. */
-export function declaredErrorNames(shape: Shape): string[] {
-  if (shape.kind !== 'object') return [];
-  const errors = shape.fields.find(([key]) => key === 'errors')?.[1];
-  const item = errors?.kind === 'list' ? errors.item : undefined;
-  return item?.kind === 'abstract' ? [...item.members.keys()] : [];
-}

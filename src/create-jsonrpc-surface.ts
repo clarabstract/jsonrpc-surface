@@ -54,6 +54,8 @@ const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
+// A request the surface can't take at all (method, media type, Accept, size) is bad input, as the outcome table has it.
+const BAD_INPUT = outcomeCode('badInput', 'jsonrpc') as number;
 const INTERNAL_ERROR = -32603;
 
 const REFUSED = new Set(['unauthenticated', 'badInput', 'notAllowed']);
@@ -95,12 +97,12 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     const caller = await checkToken(req, res);
     if (!caller) return;
     if (requestPath(req.url) !== JSON_RPC_PATH) return refuse(req, res, 404, INVALID_REQUEST, 'Nothing is served at that path.');
-    if (req.method !== 'POST') return refuse(req, res, 405, INVALID_REQUEST, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
-    if (!acceptsJson(req.headers.accept)) return refuse(req, res, 406, INVALID_REQUEST, 'The answer is application/json, which the Accept header rules out.');
+    if (req.method !== 'POST') return refuse(req, res, 405, BAD_INPUT, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
+    if (!acceptsJson(req.headers.accept)) return refuse(req, res, 406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
     if (mediaType(req.headers['content-type']) !== 'application/json') {
-      return refuse(req, res, 415, INVALID_REQUEST, 'Send the request as application/json, in UTF-8.');
+      return refuse(req, res, 415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
     }
-    if (Number(req.headers['content-length']) > limit) return refuse(req, res, 413, INVALID_REQUEST, 'The request body is too large.');
+    if (Number(req.headers['content-length']) > limit) return refuse(req, res, 413, BAD_INPUT, 'The request body is too large.');
     // Every check the headers allow has passed, the token check first.
     if (req.httpVersion === '1.1' && EXPECTS_CONTINUE.test(req.headers.expect ?? '')) res.writeContinue();
     let body: Buffer | typeof TOO_LARGE;
@@ -111,7 +113,7 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       res.destroy();
       return;
     }
-    if (body === TOO_LARGE) return refuse(req, res, 413, INVALID_REQUEST, 'The request body is too large.');
+    if (body === TOO_LARGE) return refuse(req, res, 413, BAD_INPUT, 'The request body is too large.');
 
     let parsed: unknown;
     try {
