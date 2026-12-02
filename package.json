@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "The JSON-RPC 2.0 surface of a service: one method per operation of its GraphQL schema, batches up to a cap, the token check before any body is read, and a request body limit",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.18"
