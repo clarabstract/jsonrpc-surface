@@ -103,6 +103,9 @@ type Query {
 
   """Fails unexpectedly."""
   explode: String @allow(roles: [MEMBER])
+
+  """A list that may be null, and is: a success carrying null, never not found."""
+  noTags: [String!] @allow(roles: [MEMBER])
 }
 
 type Mutation {

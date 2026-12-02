@@ -109,11 +109,11 @@ bad-input and not-allowed refusals are 400 and 403; its failure 500), 404
 (any path but `/jsonrpc`), 405 with `Allow: POST`, 406 (an `Accept` that
 rules out JSON), 415 (not `application/json`, or a charset other than
 UTF-8), 413. These carry `Connection: close` and the socket is closed once
-the answer is written (`closeConnectionAfterAnswer` from graphql-surface),
-so nothing more is read. `100 Continue` is sent only after the token check
+the answer is written (`answerAndClose` from
+[node-http-refusal](../node-http-refusal)), so nothing more is read. `100 Continue` is sent only after the token check
 and every header check. Requests pipelined on one connection are taken in
-turn (`takeRequestInTurn`). A token check that throws is logged as
-`logAuthenticateFailure` does.
+turn (`takeRequestInTurn`). A token check that throws is logged by
+jwt-tenant-auth's `logAuthenticateFailure`.
 
 ## Batches
 
@@ -145,15 +145,16 @@ batch cap, and runs one call at a time.
   `jsonrpc` code in the body; the runner's table gives 401 as the code for
   unauthenticated.
 - Which types are entities (so which fields are links) is decided by the
-  runner's rule, repeated in `src/response-shape.ts` (copied from rest-surface).
+  runner's rule: a result is the runner's `withLinksAsIds` of its
+  `responseShape`, as on REST. A null result is not found only when the
+  operation's result is a nullable entity; any other null is a result of `null`.
 
-## Copied from rest-surface
+## Shared with the other surfaces
 
-For a later pass to consolidate: `src/response-shape.ts` (whole file; its
-`declaredErrorNames` is unused here), and in `src/http.ts`: `headersOf`,
-`requestPath`, `mediaType`, `acceptsJson`, `readBody`, `errorDetails`,
-`EXPECTS_CONTINUE`. The `send` and `refuse` helpers are adapted, not copied.
-Test support (`cluster.ts`, `http.ts`, `memory-logger.ts`, fixtures) is
+The HTTP helpers (headers, path, media type, Accept, the bounded body read,
+answering and closing, taking requests in turn) are node-http-refusal's; the
+response shape and the logger helpers are graphql-command-runner's. Test
+support (`cluster.ts`, `http.ts`, `memory-logger.ts`, fixtures) is still
 copied from rest-surface's tests.
 
 ## Tests

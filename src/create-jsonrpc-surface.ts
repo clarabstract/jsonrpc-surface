@@ -1,10 +1,32 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parse, type DocumentNode, type GraphQLField } from 'graphql';
-import { MASKED_MESSAGE, outcomeCode, outcomeOf, type CommandRunner, type Logger } from 'graphql-command-runner';
-import { closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
-import type { AuthenticateResult, Caller, RequestHeaders } from 'jwt-tenant-auth';
-import { EXPECTS_CONTINUE, TOO_LARGE, acceptsJson, errorDetails, headersOf, mediaType, readBody, requestPath } from './http.ts';
-import { responseShape, toBody, type Shape } from './response-shape.ts';
+import {
+  MASKED_MESSAGE,
+  NOT_FOUND_MESSAGE,
+  NOT_FOUND_TYPENAME,
+  consoleLogger,
+  errorDetails,
+  outcomeCode,
+  outcomeOf,
+  responseShape,
+  withLinksAsIds,
+  type CommandRunner,
+  type Logger,
+  type OperationInfo,
+  type ResponseShape,
+} from 'graphql-command-runner';
+import { logAuthenticateFailure, type Authenticate, type AuthenticateResult, type Caller } from 'jwt-tenant-auth';
+import {
+  TOO_LARGE,
+  acceptsJson,
+  answerAndClose,
+  headersOf,
+  readBody,
+  requestPath,
+  sendContinueIfAsked,
+  takeRequestInTurn,
+  utf8MediaType,
+} from 'node-http-refusal';
 
 /** The one path the surface answers. */
 export const JSON_RPC_PATH = '/jsonrpc';
@@ -12,7 +34,7 @@ export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 export const DEFAULT_MAX_BATCH_SIZE = 20;
 
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
-export type Authenticate = (headers: RequestHeaders) => Promise<AuthenticateResult>;
+export type { Authenticate };
 
 /** What the surface needs of the command runner. */
 export type Runner = Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
@@ -35,10 +57,10 @@ export interface JsonRpcSurface {
 }
 
 interface Method {
+  info: OperationInfo;
   field: GraphQLField<unknown, unknown>;
   document: DocumentNode;
-  shape: Shape;
-  name: string;
+  shape: ResponseShape;
 }
 
 type Id = string | number | null;
@@ -59,11 +81,6 @@ const BAD_INPUT = outcomeCode('badInput', 'jsonrpc') as number;
 const INTERNAL_ERROR = -32603;
 
 const REFUSED = new Set(['unauthenticated', 'badInput', 'notAllowed']);
-
-const consoleLogger: Logger = {
-  error: (message, details) => console.error(message, details ?? ''),
-  warn: (message, details) => console.warn(message, details ?? ''),
-};
 
 /**
  * The JSON-RPC 2.0 surface: one method per operation. Throws a TypeError
@@ -89,7 +106,7 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     const root = info.kind === 'query' ? runner.schema.getQueryType() : runner.schema.getMutationType();
     const field = root?.getFields()[info.name] as GraphQLField<unknown, unknown> | undefined;
     if (!field) throw new TypeError(`The JSON-RPC surface can't start: the schema has no ${info.kind} ${info.name}`);
-    methods.set(info.name, { name: info.name, field, shape: responseShape(runner.schema, info.responseDocument), document: parse(info.responseDocument) });
+    methods.set(info.name, { info, field, shape: responseShape(runner.schema, info.responseDocument), document: parse(info.responseDocument) });
   }
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -99,12 +116,12 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     if (requestPath(req.url) !== JSON_RPC_PATH) return refuse(req, res, 404, INVALID_REQUEST, 'Nothing is served at that path.');
     if (req.method !== 'POST') return refuse(req, res, 405, BAD_INPUT, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
     if (!acceptsJson(req.headers.accept)) return refuse(req, res, 406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
-    if (mediaType(req.headers['content-type']) !== 'application/json') {
+    if (utf8MediaType(req.headers['content-type']) !== 'application/json') {
       return refuse(req, res, 415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
     }
     if (Number(req.headers['content-length']) > limit) return refuse(req, res, 413, BAD_INPUT, 'The request body is too large.');
     // Every check the headers allow has passed, the token check first.
-    if (req.httpVersion === '1.1' && EXPECTS_CONTINUE.test(req.headers.expect ?? '')) res.writeContinue();
+    sendContinueIfAsked(req, res);
     let body: Buffer | typeof TOO_LARGE;
     try {
       body = await readBody(req, limit);
@@ -192,18 +209,18 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       if (!names.has(key)) return errorReply(id, INVALID_PARAMS, `${JSON.stringify(key.slice(0, 64))} is not an argument this operation takes.`);
     }
 
-    const result = await runner.execute({ document: method.document, variables, operationName: method.name, caller });
-    const outcome = outcomeOf(result, method.name);
-    const payload = result.data?.[method.name];
-    if (outcome === undefined) return { jsonrpc: '2.0', id, result: toBody(method.shape, payload) };
+    const result = await runner.execute({ document: method.document, variables, operationName: method.info.name, caller });
+    const outcome = outcomeOf(result, method.info);
+    const payload = result.data?.[method.info.name];
+    if (outcome === undefined) return { jsonrpc: '2.0', id, result: withLinksAsIds(method.shape, payload) };
     const code = outcomeCode(outcome, 'jsonrpc') as number;
     if (result.errors?.length) return errorReply(id, code, result.errors[0]!.message);
     if (outcome === 'notFound' && payload === null) {
-      const data = { errors: [{ __typename: 'NotFound', message: 'Nothing in this tenant has that ID.' }] };
-      return errorReply(id, code, 'Nothing in this tenant has that ID.', data);
+      const data = { errors: [{ __typename: NOT_FOUND_TYPENAME, message: NOT_FOUND_MESSAGE }] };
+      return errorReply(id, code, NOT_FOUND_MESSAGE, data);
     }
     if (outcome === 'notFound' || outcome === 'declaredError') {
-      const data = toBody(method.shape, payload) as { errors?: { message?: string }[] };
+      const data = withLinksAsIds(method.shape, payload) as { errors?: { message?: string }[] };
       return errorReply(id, code, data.errors?.[0]?.message ?? 'The operation declared an error.', data);
     }
     return errorReply(id, INTERNAL_ERROR, MASKED_MESSAGE);
@@ -229,16 +246,18 @@ function errorReply(id: Id, code: number, message: string, data?: unknown): Repl
   return { jsonrpc: '2.0', id, error: data === undefined ? { code, message } : { code, message, data } };
 }
 
+const JSON_TYPE = { 'content-type': 'application/json; charset=utf-8' };
+
 /** Writes the reply or batch of replies; no reply at all (only notifications) is 204. */
-function send(res: ServerResponse, status: number, reply?: Reply | Reply[], headers: Record<string, string> = {}): void {
+function send(res: ServerResponse, status: number, reply?: Reply | Reply[]): void {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
   if (reply === undefined) {
-    res.writeHead(status, { ...headers, 'content-length': '0' });
+    res.writeHead(status, { 'content-length': '0' });
     res.end();
     return;
   }
   const body = JSON.stringify(reply);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers, 'content-length': String(Buffer.byteLength(body)) });
+  res.writeHead(status, { ...JSON_TYPE, 'content-length': String(Buffer.byteLength(body)) });
   res.end(body);
 }
 
@@ -247,10 +266,5 @@ function send(res: ServerResponse, status: number, reply?: Reply | Reply[], head
  * connection once the answer is written, so nothing more of it is read.
  */
 function refuse(req: IncomingMessage, res: ServerResponse, status: number, code: number, message: string, headers: Record<string, string> = {}): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) {
-    res.destroy();
-    return;
-  }
-  closeConnectionAfterAnswer(req, res);
-  send(res, status, errorReply(null, code, message), { ...headers, connection: 'close' });
+  answerAndClose(req, res, status, { ...JSON_TYPE, ...headers }, JSON.stringify(errorReply(null, code, message)));
 }

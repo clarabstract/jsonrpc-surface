@@ -97,6 +97,10 @@ describe('the JSON-RPC surface', () => {
       assert.deepEqual([e.code, e.data], [-32004, { errors: [{ __typename: 'NotFound', message: 'Nothing in this tenant has that ID.' }] }]);
     });
 
+    it('answers a null result that is not an entity as a result of null, not as not found', async () => {
+      assert.equal(await result('noTags', {}), null);
+    });
+
     it('answers a declared error (-32009) with its type name and fields, and NotFound in a payload as -32004', async () => {
       const folder = (await result('addFolder', { name: 'taken' })).folder.id;
       const first = await result('addNote', { body: 'only once', colour: 'RED', folderId: folder });

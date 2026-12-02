@@ -95,6 +95,9 @@ const handlers: Record<string, Handler> = {
   explode() {
     throw new Error('secret internal detail: /srv/app/handler.ts line 42');
   },
+  noTags() {
+    return null;
+  },
   async addFolder({ tx, args }) {
     const id = newId();
     await tx`insert into folder (id, name) values (${id}, ${args.name})`;

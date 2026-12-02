@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SIBLINGS = ['graphql-command-runner', 'pg-tenant-guard', 'jwt-tenant-auth', 'graphql-surface'];
+const SIBLINGS = ['graphql-command-runner', 'pg-tenant-guard', 'jwt-tenant-auth', 'node-http-refusal'];
 
 function digest(dir) {
   if (!existsSync(dir)) return null;
