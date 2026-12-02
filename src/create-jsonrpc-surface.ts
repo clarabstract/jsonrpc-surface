@@ -18,16 +18,15 @@ import {
 } from 'graphql-command-runner';
 import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
 import {
-  TOO_LARGE,
+  DEFAULT_MAX_REQUEST_BODY_SIZE,
+  admitRequest,
   answerAndClose,
   answerMediaType,
   headersOf,
-  readBody,
-  readMaxRequestBodySize,
+  isBodySizeLimit,
   requestPath,
-  sendContinueIfAsked,
-  takeRequestInTurn,
   utf8MediaType,
+  type Refusal,
 } from 'node-http-refusal';
 
 /** The one path the surface answers. */
@@ -93,7 +92,8 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     problems.push('runner must be a command runner with a schema, operations and execute');
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
-  const limit = readMaxRequestBodySize(options?.maxRequestBodySize, problems);
+  const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+  if (!isBodySizeLimit(limit)) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   const batchCap = options?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
   if (!Number.isSafeInteger(batchCap) || batchCap < 1) problems.push('maxBatchSize must be a whole number of calls, at least 1');
   if (problems.length) throw new TypeError(`The JSON-RPC surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
@@ -109,26 +109,22 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
   }
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // The token check comes first: before the method, media type or any body is looked at.
-    const caller = await checkToken(req, res);
-    if (!caller) return;
-    if (req.method !== 'POST') return refuse(req, res, 405, BAD_INPUT, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
-    if (!answerMediaType(req.headers.accept, ['application/json'])) return refuse(req, res, 406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
-    if (utf8MediaType(req.headers['content-type']) !== 'application/json') {
-      return refuse(req, res, 415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
-    }
-    if (Number(req.headers['content-length']) > limit) return refuse(req, res, 413, BAD_INPUT, 'The request body is too large.');
-    // Every check the headers allow has passed, the token check first.
-    sendContinueIfAsked(req, res);
-    let body: Buffer | typeof TOO_LARGE;
-    try {
-      body = await readBody(req, limit);
-    } catch {
-      // The client went away mid-body: nobody to answer.
-      res.destroy();
-      return;
-    }
-    if (body === TOO_LARGE) return refuse(req, res, 413, BAD_INPUT, 'The request body is too large.');
+    let caller!: Caller;
+    // Every check the headers allow, the token check first; then the body, up to the limit.
+    const body = await admitRequest(req, res, {
+      async check() {
+        const checked = await checkToken(req);
+        if ('status' in checked) return checked;
+        caller = checked.caller;
+        if (req.method !== 'POST') return refusal(405, BAD_INPUT, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
+        if (!answerMediaType(req.headers.accept, ['application/json'])) return refusal(406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
+        if (utf8MediaType(req.headers['content-type']) !== 'application/json') return refusal(415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
+        return undefined;
+      },
+      maxBodySize: limit,
+      tooLarge: () => refusal(413, BAD_INPUT, 'The request body is too large.'),
+    });
+    if (body === undefined) return;
 
     let parsed: unknown;
     try {
@@ -153,15 +149,12 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
   }
 
   /** The caller, or undefined once a refusal has been answered. */
-  async function checkToken(req: IncomingMessage, res: ServerResponse): Promise<Caller | undefined> {
+  async function checkToken(req: IncomingMessage): Promise<{ caller: Caller } | Refusal> {
     const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
-    if (result.ok) return result.caller;
-    if (result.outcome === 'internal') refuse(req, res, 500, INTERNAL_ERROR, MASKED_MESSAGE);
-    else {
-      const status = outcomeCode(result.outcome, 'rest') as number;
-      refuse(req, res, status, outcomeCode(result.outcome, 'jsonrpc') as number, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
-    }
-    return undefined;
+    if (result.ok) return { caller: result.caller };
+    if (result.outcome === 'internal') return refusal(500, INTERNAL_ERROR, MASKED_MESSAGE);
+    const status = outcomeCode(result.outcome, 'rest') as number;
+    return refusal(status, outcomeCode(result.outcome, 'jsonrpc') as number, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
   }
 
   /** The reply to one call, or undefined for a notification. */
@@ -216,16 +209,17 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
 
   return {
     path: JSON_RPC_PATH,
-    handle(req, res) {
-      return takeRequestInTurn(req, res, async () => {
-        try {
-          await serve(req, res);
-        } catch (error) {
-          logger.error('the JSON-RPC surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
-          if (res.headersSent || res.writableEnded) res.destroy();
-          else refuse(req, res, 500, INTERNAL_ERROR, MASKED_MESSAGE);
+    async handle(req, res) {
+      try {
+        await serve(req, res);
+      } catch (error) {
+        logger.error('the JSON-RPC surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
+        if (res.headersSent || res.writableEnded) res.destroy();
+        else {
+          const { status, headers, body } = refusal(500, INTERNAL_ERROR, MASKED_MESSAGE);
+          answerAndClose(req, res, status, headers, body);
         }
-      });
+      }
     },
   };
 }
@@ -249,10 +243,7 @@ function send(res: ServerResponse, status: number, reply?: Reply | Reply[]): voi
   res.end(body);
 }
 
-/**
- * Refuses a request whose body hasn't been read: answers, then destroys the
- * connection once the answer is written, so nothing more of it is read.
- */
-function refuse(req: IncomingMessage, res: ServerResponse, status: number, code: number, message: string, headers: Record<string, string> = {}): void {
-  answerAndClose(req, res, status, { ...JSON_TYPE, ...headers }, JSON.stringify(errorReply(null, code, message)));
+/** The answer that refuses a request whose body hasn't been read. */
+function refusal(status: number, code: number, message: string, headers: Record<string, string> = {}): Refusal {
+  return { status, headers: { ...JSON_TYPE, ...headers }, body: JSON.stringify(errorReply(null, code, message)) };
 }

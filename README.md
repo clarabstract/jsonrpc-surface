@@ -112,7 +112,8 @@ UTF-8), 413. These carry `Connection: close` and the socket is closed once
 the answer is written (`answerAndClose` from
 [node-http-refusal](../node-http-refusal)), so nothing more is read. `100 Continue` is sent only after the token check
 and every header check. Requests pipelined on one connection are taken in
-turn (`takeRequestInTurn`). A token check that throws is logged by
+turn. That order (turn, checks, refusal or `100 Continue`, then the body) is
+node-http-refusal's `admitRequest`, called with the surface's checks. A token check that throws is logged by
 jwt-tenant-auth's `logAuthenticateFailure`.
 
 ## Batches
