@@ -1,0 +1,45 @@
+{
+  "name": "jsonrpc-surface",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The JSON-RPC 2.0 surface of a service: one method per operation of its GraphQL schema, batches up to a cap, the token check before any body is read, and a request body limit",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "check-siblings": "node scripts/sibling-copies.mjs check",
+    "refresh-siblings": "node scripts/sibling-copies.mjs refresh && npm install",
+    "test": "npm run check-siblings && npm run build && npm run typecheck && node --test --test-global-setup=test/support/global-setup.ts \"test/**/*.test.ts\"",
+    "test:unit": "node --test \"test/unit/*.test.ts\""
+  },
+  "peerDependencies": {
+    "graphql": "16.15.0",
+    "graphql-command-runner": "0.1.0",
+    "graphql-surface": "0.1.0",
+    "jwt-tenant-auth": "0.1.0"
+  },
+  "devDependencies": {
+    "@embedded-postgres/windows-x64": "18.7.0-beta.19",
+    "@types/node": "22.20.7",
+    "graphql": "16.15.0",
+    "graphql-command-runner": "file:../graphql-command-runner",
+    "graphql-surface": "file:../graphql-surface",
+    "jwt-tenant-auth": "file:../jwt-tenant-auth",
+    "embedded-postgres": "18.7.0-beta.19",
+    "postgres": "4.1.1",
+    "typescript": "6.0.3"
+  }
+}

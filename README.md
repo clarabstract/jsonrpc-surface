@@ -1,0 +1,170 @@
+# jsonrpc-surface
+
+![AI-DECLARATION: auto](https://img.shields.io/badge/䷼%20AI--DECLARATION-auto-ede9fe?labelColor=ede9fe)
+
+> **Status: vibecoded, not reviewed.** Written by Claude, an AI coding agent,
+> in one unattended session from a brief; no human has read the code. It has
+> protocol tests and tests over HTTP against a real PostgreSQL 18, but treat
+> it as unaudited: this is where the token check is enforced for JSON-RPC,
+> and the first code a caller's text reaches. Details in
+> [AI-DECLARATION.md](AI-DECLARATION.md).
+
+The JSON-RPC 2.0 surface of a service: one method per operation of its
+GraphQL schema, batches up to a cap, the token check before any body is read,
+and a request body limit. It runs every operation through
+[graphql-command-runner](../graphql-command-runner)'s `execute` with the
+operation's generated response document, and verifies no tokens itself:
+`authenticate` comes from [jwt-tenant-auth](../jwt-tenant-auth). Node's
+built-in `http` only. It follows the
+[JSON-RPC 2.0 specification](https://www.jsonrpc.org/specification).
+
+## Mounting it
+
+```ts
+import { createJsonRpcSurface } from 'jsonrpc-surface';
+
+const rpc = createJsonRpcSurface({
+  runner,                                  // from createCommandRunner
+  authenticate: tokenCheck.authenticate,   // from createTokenCheck
+  maxRequestBodySize: 1024 * 1024,         // the default
+  maxBatchSize: 20,                        // the default
+  logger,                                  // { error, warn }; console by default
+});
+
+// rpc.paths is ['/jsonrpc']. In the host it is a mount with this handler:
+mounts.push({ path: '/jsonrpc', handle: rpc.handle });
+// And, as for every surface, the server's `checkContinue` goes to the router,
+// so only the surface sends `100 Continue`, after the token check.
+```
+
+```ts
+function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSurface;
+
+interface JsonRpcSurfaceOptions {
+  runner: Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
+  authenticate: (headers: RequestHeaders) => Promise<AuthenticateResult>;
+  maxRequestBodySize?: number;
+  maxBatchSize?: number;
+  logger?: Logger;
+}
+
+interface JsonRpcSurface {
+  readonly paths: readonly string[];
+  handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
+}
+```
+
+It throws a `TypeError` naming every problem with the options.
+
+## Methods and params
+
+Each operation is a method named exactly after it (queries and mutations
+alike). Params are named: an object of the operation's arguments, taken as
+it is, explicit nulls included. No params means no arguments. The
+`idempotencyKey` of a mutation the schema doesn't declare idempotent is an
+ordinary param. Values use the framework's wire forms (IDs, dates,
+date-times, decimals) as on every surface.
+
+The result is the operation's generated response, with each link to another
+entity as that entity's bare ID (a list of links as a list of IDs); fields
+that take arguments aren't there.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"addNote","params":{"body":"hi","colour":"RED","folderId":"01..."}}
+{"jsonrpc":"2.0","id":1,"result":{"note":{"id":"01...","body":"hi","colour":"RED","folder":"01...","alsoIn":[]},"errors":[]}}
+```
+
+A request is `POST /jsonrpc` with `Content-Type: application/json` (UTF-8)
+and a bearer token. A call without an `id` is a notification: it runs and
+gets no reply (a lone notification, or a batch of only notifications, gets
+`204`).
+
+## Errors
+
+Codes are the `jsonrpc` column of the runner's outcome table, plus the
+specification's own. Every error has `code` and `message`; a declared error
+or not-found also has `data`, the payload itself (`{ errors: [{ __typename,
+message, ...fields }] }`), so a caller branches on `__typename`.
+
+| Outcome | Code |
+|---|---|
+| Body isn't valid UTF-8 JSON | -32700 |
+| Not a valid call (not an object, `jsonrpc` not `"2.0"`, `method` not a string, `id` not a string, number or null, `params` present but not an object or array); an empty batch; a batch over the cap | -32600 |
+| Unknown method | -32601 |
+| Params by position, a param the operation doesn't take, or bad input (malformed value, missing argument, a handler's `badInput`) | -32602 |
+| Not found: a well-formed ID that matches nothing, or a declared `NotFound` | -32004 |
+| A declared error in the payload | -32009 |
+| A role or scope not allowed | -32003 |
+| An unexpected failure | -32603, `Unexpected error.` and nothing else |
+| No valid token | 401 |
+
+An invalid call is answered with its `id` when that can be read, else
+`null`. A notification that is itself invalid gets the -32600 reply (it
+can't be known to be one); a valid notification that fails gets nothing.
+
+**HTTP.** JSON-RPC results and errors are `200`. Refusals before the body is
+read carry the HTTP status that names the reason and a JSON-RPC error body
+with a null id: the token check's (401 with `WWW-Authenticate: Bearer`; its
+bad-input and not-allowed refusals are 400 and 403; its failure 500), 404
+(any path but `/jsonrpc`), 405 with `Allow: POST`, 406 (an `Accept` that
+rules out JSON), 415 (not `application/json`, or a charset other than
+UTF-8), 413. These carry `Connection: close` and the socket is closed once
+the answer is written (`closeConnectionAfterAnswer` from graphql-surface),
+so nothing more is read. `100 Continue` is sent only after the token check
+and every header check. Requests pipelined on one connection are taken in
+turn (`takeRequestInTurn`). A token check that throws is logged as
+`logAuthenticateFailure` does.
+
+## Batches
+
+- Up to `maxBatchSize` calls (20 by default; notifications count). Empty, or
+  over the cap, the whole batch is refused with one -32600 error and no call
+  runs.
+- Calls run one after another in the order sent, never in parallel, each in
+  its own transaction (the runner's). A failing call leaves the others'
+  effects in place: a batch is not atomic.
+- The replies come back in one array, in call order, without notifications'.
+
+## Limits
+
+Request body: 1 MiB by default. A stated length over it is refused (413)
+before any is read; a chunked body is refused as soon as it crosses it;
+exactly the limit is accepted. How long a body may take to arrive is the
+host's `requestTimeout`. The work one request can start is bounded by the
+batch cap, and runs one call at a time.
+
+## Choices the plan left open
+
+- The path is `/jsonrpc`; any other path gets 404 (after the token check).
+- The batch cap is an option, default 20; the plan gives no number.
+- Calls in a batch run sequentially.
+- Result and error shapes follow the REST surface: a declared error's `data`
+  is the payload, a not-found query's is `{ errors: [{ __typename: 'NotFound', message }] }`.
+- Unknown param names are refused as -32602 (as REST refuses unknown keys).
+- The token check's refusals use the REST statuses (401/400/403/500) with the
+  `jsonrpc` code in the body; the runner's table gives 401 as the code for
+  unauthenticated.
+- Which types are entities (so which fields are links) is decided by the
+  runner's rule, repeated in `src/response-shape.ts` (copied from rest-surface).
+
+## Copied from rest-surface
+
+For a later pass to consolidate: `src/response-shape.ts` (whole file; its
+`declaredErrorNames` is unused here), and in `src/http.ts`: `headersOf`,
+`requestPath`, `mediaType`, `acceptsJson`, `readBody`, `errorDetails`,
+`EXPECTS_CONTINUE`. The `send` and `refuse` helpers are adapted, not copied.
+Test support (`cluster.ts`, `http.ts`, `memory-logger.ts`, fixtures) is
+copied from rest-surface's tests.
+
+## Tests
+
+```
+npm install
+npm test        # checks the sibling copies, builds, type-checks, runs every test
+npm run test:unit
+```
+
+The database tests start one embedded PostgreSQL 18 cluster per run, give
+each file its own database, and stop the cluster at the end. They need Node
+24 or later for `--test-global-setup`. Siblings are installed as copies
+(`.npmrc`); after rebuilding one, run `npm run refresh-siblings`.

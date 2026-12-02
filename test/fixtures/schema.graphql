@@ -1,0 +1,141 @@
+"""
+A test service that files notes in folders. Each operation is there for one
+behaviour of the JSON-RPC surface.
+"""
+schema {
+  query: Query
+  mutation: Mutation
+}
+
+enum Role {
+  MEMBER
+  ADMIN
+}
+
+enum Colour {
+  RED
+  BLUE
+}
+
+type Folder @spec(path: "entities.folder") {
+  id: ID!
+  name: String!
+}
+
+type Note @spec(path: "entities.note") {
+  id: ID!
+  body: String!
+  colour: Colour!
+  """A link: sent as the folder's bare ID."""
+  folder: Folder!
+  """A list of links: sent as a list of bare IDs."""
+  alsoIn: [Folder!]!
+  """Takes an argument, so it is left out of the generated response."""
+  excerpt(length: Int!): String
+}
+
+"""What the echo handler was given, as a value type."""
+type Echo {
+  given: [String!]!
+  text: String
+  count: Int
+  ratio: Float
+  flag: Boolean
+  colour: Colour
+  tags: [String!]
+  counts: [Int!]
+  filter: EchoFilter
+  day: Date
+  at: DateTime
+  amount: Decimal
+  id: ID
+}
+
+type EchoFilter {
+  min: Int
+  name: String
+  colours: [Colour!]
+}
+
+input Filter {
+  min: Int
+  name: String
+  colours: [Colour!]
+  inner: Inner
+}
+
+input Inner {
+  depth: Int
+}
+
+type Query {
+  """Echoes the arguments it was given."""
+  echo(
+    text: String
+    count: Int
+    ratio: Float
+    flag: Boolean
+    colour: Colour
+    tags: [String!]
+    counts: [Int!]
+    filter: Filter
+    filters: [Filter!]
+    day: Date
+    at: DateTime
+    amount: Decimal
+    id: ID
+  ): Echo! @allow(roles: [MEMBER, ADMIN])
+
+  """Requires its argument."""
+  shout(text: String!): String! @allow(roles: [MEMBER, ADMIN])
+
+  """One note, or not found."""
+  note(id: ID!): Note @allow(roles: [MEMBER, ADMIN])
+
+  """Every note in the caller's tenant."""
+  notes: [Note!]! @allow(roles: [MEMBER, ADMIN])
+
+  """Only admins may call it."""
+  adminReport: String @allow(roles: [ADMIN])
+
+  """Refuses its argument as bad input."""
+  refuse(text: String): String @allow(roles: [MEMBER])
+
+  """Fails unexpectedly."""
+  explode: String @allow(roles: [MEMBER])
+}
+
+type Mutation {
+  """Adds a folder."""
+  addFolder(name: String!): AddFolderPayload! @effect(kind: WRITE) @allow(roles: [MEMBER])
+
+  """Adds a note to a folder. Not found if the folder isn't there; refused if the body is taken."""
+  addNote(body: String!, colour: Colour!, folderId: ID!, alsoInIds: [ID!]): AddNotePayload!
+    @effect(kind: WRITE)
+    @allow(roles: [MEMBER])
+
+  """Renames a folder. Repeating it changes nothing further."""
+  renameFolder(id: ID!, name: String!): AddFolderPayload!
+    @effect(kind: WRITE, idempotent: true)
+    @allow(roles: [MEMBER])
+}
+
+type AddFolderPayload {
+  folder: Folder
+  errors: [AddFolderError!]!
+}
+
+union AddFolderError = NotFound
+
+type AddNotePayload {
+  note: Note
+  errors: [AddNoteError!]!
+}
+
+union AddNoteError = NotFound | BodyTaken
+
+"""The folder already has a note with exactly this body."""
+type BodyTaken implements Error {
+  message: String!
+  note: Note!
+}
