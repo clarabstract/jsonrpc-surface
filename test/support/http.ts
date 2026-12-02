@@ -13,16 +13,15 @@ export interface Listening {
 }
 
 /**
- * A Node server that sends the surface's paths to it, as the host's router
+ * A Node server that sends the surface's one path to it, as the host's router
  * does, and answers anything else 404. Like the host, it listens for
  * `checkContinue`, so Node doesn't answer `100 Continue` by itself.
  */
 export async function serveSurface(options: JsonRpcSurfaceOptions): Promise<Listening> {
   const surface = createJsonRpcSurface(options);
-  const paths = new Set(surface.paths);
   const route = (req: http.IncomingMessage, res: http.ServerResponse) => {
     const path = (req.url ?? '').split('?')[0]!;
-    if (paths.has(path)) return void surface.handle(req, res);
+    if (path === surface.path) return void surface.handle(req, res);
     res.writeHead(404, { 'content-length': '0', connection: 'close' }).end();
   };
   const server = http.createServer({ requestTimeout: 30_000 }, route);

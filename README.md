@@ -28,11 +28,12 @@ const rpc = createJsonRpcSurface({
   authenticate: tokenCheck.authenticate,   // from createTokenCheck
   maxRequestBodySize: 1024 * 1024,         // the default
   maxBatchSize: 20,                        // the default
-  logger,                                  // { error, warn }; console by default
+  logger,                                  // { error, warn }; console by default; one that throws is ignored
 });
 
-// rpc.paths is ['/jsonrpc']. In the host it is a mount with this handler:
-mounts.push({ path: '/jsonrpc', handle: rpc.handle });
+// rpc.path is '/jsonrpc'. handle serves any request it is given, so mount it
+// at that path exactly; in the host it is a mount:
+mounts.push(rpc);
 // And, as for every surface, the server's `checkContinue` goes to the router,
 // so only the surface sends `100 Continue`, after the token check.
 ```
@@ -49,7 +50,7 @@ interface JsonRpcSurfaceOptions {
 }
 
 interface JsonRpcSurface {
-  readonly paths: readonly string[];
+  readonly path: string;                  // '/jsonrpc'
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }
 ```
@@ -104,9 +105,8 @@ can't be known to be one); a valid notification that fails gets nothing.
 
 **HTTP.** JSON-RPC results and errors are `200`. Refusals before the body is
 read carry the HTTP status that names the reason and a JSON-RPC error body
-with a null id (code -32602, bad input, for 405, 406, 415 and 413; -32600 for 404): the token check's (401 with `WWW-Authenticate: Bearer`; its
-bad-input and not-allowed refusals are 400 and 403; its failure 500), 404
-(any path but `/jsonrpc`), 405 with `Allow: POST`, 406 (an `Accept` that
+with a null id (code -32602, bad input, for 405, 406, 415 and 413): the token check's (401 with `WWW-Authenticate: Bearer`; its
+bad-input and not-allowed refusals are 400 and 403; its failure 500), 405 with `Allow: POST`, 406 (an `Accept` that
 rules out JSON), 415 (not `application/json`, or a charset other than
 UTF-8), 413. These carry `Connection: close` and the socket is closed once
 the answer is written (`answerAndClose` from
@@ -135,7 +135,8 @@ batch cap, and runs one call at a time.
 
 ## Choices the plan left open
 
-- The path is `/jsonrpc`; any other path gets 404 (after the token check).
+- The path is `/jsonrpc`. The surface doesn't look at the path: the host's
+  router sends it only `/jsonrpc`, and answers any other path itself.
 - The batch cap is an option, default 20; the plan gives no number.
 - Calls in a batch run sequentially.
 - Result and error shapes follow the REST surface: a declared error's `data`

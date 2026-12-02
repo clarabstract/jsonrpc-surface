@@ -2,7 +2,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { MASKED_MESSAGE, newWireId } from 'graphql-command-runner';
-import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '../../src/index.ts';
+import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
 import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, chunk, rawRequest, requestHead, serveSurface, testAuthenticate, type Listening } from '../support/http.ts';
@@ -38,7 +38,7 @@ describe('the JSON-RPC surface', () => {
   }
 
   it('serves one method per operation', () => {
-    assert.deepEqual(server.surface.paths, ['/jsonrpc']);
+    assert.equal(server.surface.path, '/jsonrpc');
   });
 
   describe('results', () => {
@@ -94,7 +94,7 @@ describe('the JSON-RPC surface', () => {
 
     it('answers a well-formed ID that matches nothing as not found (-32004), carrying the type name', async () => {
       const e = await error('note', { id: newWireId() });
-      assert.deepEqual([e.code, e.data], [-32004, { errors: [{ __typename: 'NotFound', message: 'Nothing in this tenant has that ID.' }] }]);
+      assert.deepEqual([e.code, e.data], [-32004, { errors: [{ __typename: 'NotFound', message: 'Nothing was found in this tenant.' }] }]);
     });
 
     it('answers a null result that is not an entity as a result of null, not as not found', async () => {

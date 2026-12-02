@@ -6,6 +6,7 @@ import {
   NOT_FOUND_TYPENAME,
   consoleLogger,
   errorDetails,
+  neverThrowingLogger,
   outcomeCode,
   outcomeOf,
   responseShape,
@@ -15,13 +16,14 @@ import {
   type OperationInfo,
   type ResponseShape,
 } from 'graphql-command-runner';
-import { logAuthenticateFailure, type Authenticate, type AuthenticateResult, type Caller } from 'jwt-tenant-auth';
+import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
 import {
   TOO_LARGE,
-  acceptsJson,
   answerAndClose,
+  answerMediaType,
   headersOf,
   readBody,
+  readMaxRequestBodySize,
   requestPath,
   sendContinueIfAsked,
   takeRequestInTurn,
@@ -30,7 +32,6 @@ import {
 
 /** The one path the surface answers. */
 export const JSON_RPC_PATH = '/jsonrpc';
-export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 export const DEFAULT_MAX_BATCH_SIZE = 20;
 
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
@@ -50,9 +51,9 @@ export interface JsonRpcSurfaceOptions {
 }
 
 export interface JsonRpcSurface {
-  /** Every path the surface answers: `/jsonrpc`. */
-  readonly paths: readonly string[];
-  /** The request listener for any of `paths`, for both `request` and `checkContinue`. */
+  /** The one path the surface answers: `/jsonrpc`. */
+  readonly path: string;
+  /** The request listener for `path`, for both `request` and `checkContinue`. It serves any request it is given: mount it at `path` exactly. */
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }
 
@@ -80,7 +81,6 @@ const INVALID_PARAMS = -32602;
 const BAD_INPUT = outcomeCode('badInput', 'jsonrpc') as number;
 const INTERNAL_ERROR = -32603;
 
-const REFUSED = new Set(['unauthenticated', 'badInput', 'notAllowed']);
 
 /**
  * The JSON-RPC 2.0 surface: one method per operation. Throws a TypeError
@@ -93,14 +93,13 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     problems.push('runner must be a command runner with a schema, operations and execute');
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
-  const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
-  if (!Number.isSafeInteger(limit) || limit < 1) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
+  const limit = readMaxRequestBodySize(options?.maxRequestBodySize, problems);
   const batchCap = options?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
   if (!Number.isSafeInteger(batchCap) || batchCap < 1) problems.push('maxBatchSize must be a whole number of calls, at least 1');
   if (problems.length) throw new TypeError(`The JSON-RPC surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
 
   const { authenticate } = options;
-  const logger = options.logger ?? consoleLogger;
+  const logger = neverThrowingLogger(options.logger ?? consoleLogger);
   const methods = new Map<string, Method>();
   for (const info of runner.operations) {
     const root = info.kind === 'query' ? runner.schema.getQueryType() : runner.schema.getMutationType();
@@ -113,9 +112,8 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     // The token check comes first: before the method, media type or any body is looked at.
     const caller = await checkToken(req, res);
     if (!caller) return;
-    if (requestPath(req.url) !== JSON_RPC_PATH) return refuse(req, res, 404, INVALID_REQUEST, 'Nothing is served at that path.');
     if (req.method !== 'POST') return refuse(req, res, 405, BAD_INPUT, 'JSON-RPC calls are sent with POST.', { allow: 'POST' });
-    if (!acceptsJson(req.headers.accept)) return refuse(req, res, 406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
+    if (!answerMediaType(req.headers.accept, ['application/json'])) return refuse(req, res, 406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
     if (utf8MediaType(req.headers['content-type']) !== 'application/json') {
       return refuse(req, res, 415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
     }
@@ -156,23 +154,13 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
 
   /** The caller, or undefined once a refusal has been answered. */
   async function checkToken(req: IncomingMessage, res: ServerResponse): Promise<Caller | undefined> {
-    let result: AuthenticateResult;
-    try {
-      result = await authenticate(headersOf(req));
-    } catch (error) {
-      logAuthenticateFailure(logger, error, { method: req.method, path: requestPath(req.url) });
-      refuse(req, res, 500, INTERNAL_ERROR, MASKED_MESSAGE);
-      return undefined;
-    }
-    if (result?.ok === true && result.caller !== null && typeof result.caller === 'object') return result.caller;
-    if (result?.ok === false && REFUSED.has(result.outcome) && typeof result.message === 'string') {
+    const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
+    if (result.ok) return result.caller;
+    if (result.outcome === 'internal') refuse(req, res, 500, INTERNAL_ERROR, MASKED_MESSAGE);
+    else {
       const status = outcomeCode(result.outcome, 'rest') as number;
-      const code = outcomeCode(result.outcome, 'jsonrpc') as number;
-      refuse(req, res, status, code, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
-      return undefined;
+      refuse(req, res, status, outcomeCode(result.outcome, 'jsonrpc') as number, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
     }
-    logger.error('authenticate returned something that is neither a caller nor a refusal');
-    refuse(req, res, 500, INTERNAL_ERROR, MASKED_MESSAGE);
     return undefined;
   }
 
@@ -227,7 +215,7 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
   }
 
   return {
-    paths: [JSON_RPC_PATH],
+    path: JSON_RPC_PATH,
     handle(req, res) {
       return takeRequestInTurn(req, res, async () => {
         try {

@@ -196,7 +196,6 @@ describe('JSON-RPC 2.0 over HTTP', () => {
       }
       const notAcceptable = await post(rpc('bump'), { accept: 'text/html' });
       assert.deepEqual([notAcceptable.status, notAcceptable.body.error.code], [406, -32602]);
-      assert.equal((await call(`${server.url}/jsonrpc/x`, 'ok', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } })).status, 404);
     });
 
     it('answers 500 with nothing about it when the token check throws', async () => {
