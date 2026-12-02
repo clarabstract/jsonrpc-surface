@@ -123,6 +123,12 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       },
       maxBodySize: limit,
       tooLarge: () => refusal(413, BAD_INPUT, 'The request body is too large.'),
+      // The generic answer a failure outside an operation gets.
+      failure: { status: 500, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: MASKED_MESSAGE }) },
+    }).catch((error: unknown) => {
+      // admitRequest has answered with `failure` and closed: only the log is left.
+      logger.error('the JSON-RPC surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
+      return undefined;
     });
     if (body === undefined) return;
 
