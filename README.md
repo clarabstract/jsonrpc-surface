@@ -107,8 +107,11 @@ can't be known to be one); a valid notification that fails gets nothing.
 read carry the HTTP status that names the reason and a JSON-RPC error body
 with a null id (code -32602, bad input, for 405, 406, 415 and 413): the token check's (401 with `WWW-Authenticate: Bearer`; its
 bad-input and tenant-not-named refusals are 400 with -32602, its not-allowed 403 with -32003; its failure 500), 405 with `Allow: POST`, 406 (an `Accept` that
-rules out JSON), 415 (not `application/json`, or a charset other than
-UTF-8), 413. These carry `Connection: close` and the socket is closed once
+rules out JSON), 415 (not `application/json`, a charset other than
+UTF-8, or a `Content-Encoding` other than `identity`: the body is never
+decompressed, so the size limit is on the bytes that are parsed), 413. A
+refusal without a valid token has a body of at most 1 KiB: a token check
+message that would make it longer gives way to a fixed one. These carry `Connection: close` and the socket is closed once
 the answer is written (`answerAndClose` from
 [node-http-refusal](../node-http-refusal)), so nothing more is read. `100 Continue` is sent only after the token check
 and every header check. Requests pipelined on one connection are taken in

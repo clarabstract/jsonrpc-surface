@@ -42,6 +42,7 @@ const runner = {
 const authenticate = async (headers: { get(name: string): string | null }) => {
   const auth = headers.get('authorization');
   if (auth === 'Bearer ok') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] } as never;
+  if (auth === 'Bearer wordy') return { ok: false, outcome: 'unauthenticated', message: 'x'.repeat(5000) } as never;
   if (auth === 'Bearer one-left') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: ['t'] } as never;
   return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' } as never;
 };
@@ -201,6 +202,27 @@ describe('JSON-RPC 2.0 over HTTP', () => {
       }
       const notAcceptable = await post(rpc('bump'), { accept: 'text/html' });
       assert.deepEqual([notAcceptable.status, notAcceptable.body.error.code], [406, -32602]);
+    });
+
+    it('keeps a refusal without a valid token to 1 KiB, whatever the token check says', async () => {
+      for (const token of [undefined, 'bad', 'wordy']) {
+        const answer = await call(`${server.url}/jsonrpc`, token, { method: 'POST', body: JSON.stringify(rpc('bump')), headers: { 'content-type': 'application/json' } });
+        assert.equal(answer.status, 401);
+        assert.ok(Buffer.byteLength(JSON.stringify(answer.body)) <= 1024, String(token));
+      }
+      const wordy = await rpcPost(server.url, 'wordy', rpc('bump'));
+      assert.deepEqual(wordy.body, { jsonrpc: '2.0', id: null, error: { code: 401, message: 'A valid bearer token is required.' } });
+    });
+
+    it('refuses a compressed body after the token check, without reading it', async () => {
+      executed.length = 0;
+      for (const encoding of ['gzip', 'deflate', 'br', 'identity, gzip', 'x-anything']) {
+        const answer = await post(rpc('bump', undefined, 1), { 'content-encoding': encoding });
+        assert.deepEqual([answer.status, answer.body.error?.code], [415, -32602], encoding);
+      }
+      assert.deepEqual(executed, []);
+      assert.equal((await rpcPost(server.url, undefined, rpc('bump'), { 'content-encoding': 'gzip' })).status, 401);
+      assert.equal((await post(rpc('bump', undefined, 1), { 'content-encoding': 'identity' })).status, 200);
     });
 
     it('refuses a request that names no tenant as bad input, even when only one is offered, and runs nothing', async () => {
