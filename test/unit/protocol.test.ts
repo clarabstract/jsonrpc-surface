@@ -3,7 +3,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSchema } from 'graphql';
 import type { CommandRunner } from 'graphql-command-runner';
-import { call, serveSurface, type Listening } from '../support/http.ts';
+import { call, chunk, rawRequest, requestHead, serveSurface, type Listening } from '../support/http.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
 import { notify, rpc, rpcPost } from '../support/rpc.ts';
 
@@ -43,6 +43,8 @@ const authenticate = async (headers: { get(name: string): string | null }) => {
   const auth = headers.get('authorization');
   if (auth === 'Bearer ok') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] } as never;
   if (auth === 'Bearer wordy') return { ok: false, outcome: 'unauthenticated', message: 'x'.repeat(5000) } as never;
+  if (auth === 'Bearer wordy-403') return { ok: false, outcome: 'notAllowed', message: 'x'.repeat(5000) } as never;
+  if (auth === 'Bearer wordy-400') return { ok: false, outcome: 'tenantNotNamed', message: 'x'.repeat(5000), tenants: ['t'] } as never;
   if (auth === 'Bearer one-left') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: ['t'] } as never;
   return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' } as never;
 };
@@ -210,6 +212,11 @@ describe('JSON-RPC 2.0 over HTTP', () => {
         assert.equal(answer.status, 401);
         assert.ok(Buffer.byteLength(JSON.stringify(answer.body)) <= 1024, String(token));
       }
+      for (const [token, status] of [['wordy-403', 403], ['wordy-400', 400]] as const) {
+        const answer = await rpcPost(server.url, token, rpc('bump'));
+        assert.equal(answer.status, status);
+        assert.ok(Buffer.byteLength(JSON.stringify(answer.body)) <= 1024, token);
+      }
       const wordy = await rpcPost(server.url, 'wordy', rpc('bump'));
       assert.deepEqual(wordy.body, { jsonrpc: '2.0', id: null, error: { code: 401, message: 'A valid bearer token is required.' } });
     });
@@ -223,6 +230,11 @@ describe('JSON-RPC 2.0 over HTTP', () => {
       assert.deepEqual(executed, []);
       assert.equal((await rpcPost(server.url, undefined, rpc('bump'), { 'content-encoding': 'gzip' })).status, 401);
       assert.equal((await post(rpc('bump', undefined, 1), { 'content-encoding': 'identity' })).status, 200);
+      executed.length = 0;
+      const head = requestHead('POST', '/jsonrpc', { authorization: 'Bearer ok', 'content-type': 'application/json', 'transfer-encoding': 'gzip, chunked', connection: 'close' });
+      const gzipped = await rawRequest(server.port, head, { body: chunk('{}'), waitMs: 2000 });
+      assert.equal(gzipped.status, 415);
+      assert.deepEqual(executed, []);
     });
 
     it('refuses a request that names no tenant as bad input, even when only one is offered, and runs nothing', async () => {

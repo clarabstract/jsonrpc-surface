@@ -111,7 +111,9 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
         if (!answerMediaType(req.headers.accept, ['application/json'])) return refusal(406, BAD_INPUT, 'The answer is application/json, which the Accept header rules out.');
         if (utf8MediaType(req.headers['content-type']) !== 'application/json') return refusal(415, BAD_INPUT, 'Send the request as application/json, in UTF-8.');
         // The body is never decompressed, so the size limit is on the bytes the handler sees; a compressed body is refused whole.
-        if (!isIdentityEncoding(req.headers['content-encoding'])) return refusal(415, BAD_INPUT, 'Send the request body uncompressed.');
+        if (!isIdentityEncoding(req.headers['content-encoding']) || !isPlainTransfer(req.headers['transfer-encoding'])) {
+          return refusal(415, BAD_INPUT, 'Send the request body uncompressed.');
+        }
         return undefined;
       },
       maxBodySize: limit,
@@ -155,13 +157,13 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       case 'unauthenticated':
         return unauthenticatedRefusal(result.message);
       case 'notAllowed':
-        return refusal(OUTCOME_CODES.notAllowed.rest, OUTCOME_CODES.notAllowed.jsonrpc, result.message);
+        return smallRefusal(OUTCOME_CODES.notAllowed.rest, OUTCOME_CODES.notAllowed.jsonrpc, result.message, 'The token does not allow this tenant.');
       // A call can't name its tenant anywhere but the Tenant-Id header, so a token that
       // lists several tenants and marks no default is bad input here. No tenant is
       // ever picked for the caller, even when only one is offered.
       case 'badInput':
       case 'tenantNotNamed':
-        return refusal(OUTCOME_CODES.badInput.rest, BAD_INPUT, result.message);
+        return smallRefusal(OUTCOME_CODES.badInput.rest, BAD_INPUT, result.message, 'Name the tenant with the Tenant-Id header.');
       default:
         return refusal(500, INTERNAL_ERROR, MASKED_MESSAGE);
     }
@@ -240,19 +242,29 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
   };
 }
 
-/** The largest body a refusal without a valid token may have, in bytes. */
+/** The largest body a refusal by the token check may have, in bytes. */
 export const MAX_UNAUTHENTICATED_BODY_SIZE = 1024;
 const UNAUTHENTICATED_MESSAGE = 'A valid bearer token is required.';
 
-/**
- * The 401 refusal. Its body is at most MAX_UNAUTHENTICATED_BODY_SIZE bytes: a
- * token check message that would make it longer gives way to a fixed one.
- */
+/** The 401 refusal, at most MAX_UNAUTHENTICATED_BODY_SIZE bytes. */
 function unauthenticatedRefusal(message: unknown): Refusal {
-  const code = OUTCOME_CODES.unauthenticated.jsonrpc;
-  const headers = { 'www-authenticate': 'Bearer' };
-  const answer = refusal(401, code, typeof message === 'string' ? message : UNAUTHENTICATED_MESSAGE, headers);
-  return Buffer.byteLength(answer.body ?? '') <= MAX_UNAUTHENTICATED_BODY_SIZE ? answer : refusal(401, code, UNAUTHENTICATED_MESSAGE, headers);
+  return smallRefusal(401, OUTCOME_CODES.unauthenticated.jsonrpc, message, UNAUTHENTICATED_MESSAGE, { 'www-authenticate': 'Bearer' });
+}
+
+/**
+ * A token check refusal whose body is at most MAX_UNAUTHENTICATED_BODY_SIZE
+ * bytes: a message that isn't a string, or would make it longer, gives way to
+ * the fixed one. The token check may not have verified the token yet.
+ */
+function smallRefusal(status: number, code: number, message: unknown, fixed: string, headers: Record<string, string> = {}): Refusal {
+  const answer = refusal(status, code, typeof message === 'string' ? message : fixed, headers);
+  return Buffer.byteLength(answer.body ?? '') <= MAX_UNAUTHENTICATED_BODY_SIZE ? answer : refusal(status, code, fixed, headers);
+}
+
+/** Whether a Transfer-Encoding header names no coding but `chunked`: Node hands over a gzip transfer coding still compressed. */
+function isPlainTransfer(header: string | undefined): boolean {
+  if (header === undefined) return true;
+  return header.split(',').every((coding) => coding.trim().toLowerCase() === 'chunked');
 }
 
 /** Whether a Content-Encoding header says the body is sent as it is: absent, empty, or only `identity`. */
