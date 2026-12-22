@@ -30,12 +30,10 @@ type Note @spec(path: "entities.note") {
   folder: Folder!
   """A list of links: sent as a list of bare IDs."""
   alsoIn: [Folder!]!
-  """Takes an argument, so it is left out of the generated response."""
-  excerpt(length: Int!): String
 }
 
 """What the echo handler was given, as a value type."""
-type Echo {
+type Echo @spec(path: "value-types.echo") {
   given: [String!]!
   text: String
   count: Int
@@ -51,7 +49,7 @@ type Echo {
   id: ID
 }
 
-type EchoFilter {
+type EchoFilter @spec(path: "value-types.echo-filter") {
   min: Int
   name: String
   colours: [Colour!]

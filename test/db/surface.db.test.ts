@@ -1,11 +1,12 @@
 // The JSON-RPC surface over HTTP, with the real command runner against Postgres.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { MASKED_MESSAGE, newWireId } from 'graphql-command-runner';
+import { MASKED_MESSAGE } from '../../src/index.ts';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
-import { SERVICE_NAME, createRunner, migration, runs } from '../fixtures/service.ts';
+import { SERVICE_NAME, createRunner, failures, migration, runs } from '../fixtures/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { call, chunk, rawRequest, requestHead, serveSurface, testAuthenticate, type Listening } from '../support/http.ts';
+import { newWireId } from '../support/ids.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
 import { notify, rpc, rpcPost } from '../support/rpc.ts';
 
@@ -21,7 +22,7 @@ describe('the JSON-RPC surface', () => {
   before(async () => {
     db = await createTestDatabase('jsonrpc');
     await db.migrate(migration(ROLES.service));
-    const runner = await createRunner(db.connect(ROLES.service), logger);
+    const runner = await createRunner(db.connect(ROLES.service));
     server = await serveSurface({ runner, authenticate: auth.authenticate, logger, maxBatchSize: 5 });
   });
   after(async () => {
@@ -42,7 +43,7 @@ describe('the JSON-RPC surface', () => {
   });
 
   describe('results', () => {
-    it('answers with the generated response, links as bare IDs and fields that take arguments left out', async () => {
+    it('answers with the runner\'s result unchanged, links as bare IDs', async () => {
       const folder = (await result('addFolder', { name: 'inbox' })).folder.id;
       const other = (await result('addFolder', { name: 'other' })).folder.id;
       const added = await result('addNote', { body: 'linked', colour: 'BLUE', folderId: folder, alsoInIds: [other, folder] });
@@ -50,7 +51,6 @@ describe('the JSON-RPC surface', () => {
       assert.deepEqual(added, { note: { id: added.note.id, body: 'linked', colour: 'BLUE', folder, alsoIn: [other, folder] }, errors: [] });
       const read = await result('note', { id: added.note.id });
       assert.deepEqual(read, added.note);
-      assert.equal(Object.hasOwn(read, 'excerpt'), false);
       assert.ok((await result('notes')).some((n: { id: string }) => n.id === added.note.id));
     });
 
@@ -94,7 +94,11 @@ describe('the JSON-RPC surface', () => {
 
     it('answers a well-formed ID that matches nothing as not found (-32004), carrying the type name', async () => {
       const e = await error('note', { id: newWireId() });
-      assert.deepEqual([e.code, e.data], [-32004, { errors: [{ __typename: 'NotFound', message: 'Nothing was found in this tenant.' }] }]);
+      assert.equal(e.code, -32004);
+      assert.deepEqual(Object.keys(e.data), ['errors']);
+      assert.equal(e.data.errors.length, 1);
+      assert.equal(e.data.errors[0].__typename, 'NotFound');
+      assert.equal(e.message, e.data.errors[0].message);
     });
 
     it('answers a null result that is not an entity as a result of null, not as not found', async () => {
@@ -120,7 +124,7 @@ describe('the JSON-RPC surface', () => {
 
     it('answers an unexpected failure as -32603 with nothing about it', async () => {
       assert.deepEqual(await error('explode', {}), { code: -32603, message: MASKED_MESSAGE });
-      assert.ok(logger.entries.some((e) => JSON.stringify(e).includes('secret internal detail')), 'logged for the operator');
+      assert.ok(failures.some((f) => f.operation === 'explode'), 'logged for the operator, by the runner');
     });
 
     it('keeps each tenant to its own rows', async () => {
@@ -213,10 +217,14 @@ describe('the JSON-RPC surface', () => {
     });
 
     it('answers the token check\'s other refusals with their codes, and its failure as a masked 500', async () => {
-      const bad = await post(rpc('shout', { text: 'x' }), 'two-tenants');
+      const bad = await post(rpc('shout', { text: 'x' }), 'bad-tenant-header');
       assert.deepEqual([bad.status, bad.body.error.code], [400, -32602]);
       const notAllowed = await post(rpc('shout', { text: 'x' }), 'other-tenant');
       assert.deepEqual([notAllowed.status, notAllowed.body.error.code], [403, -32003]);
+      const before = runs.get('shout') ?? 0;
+      const unnamed = await post(rpc('shout', { text: 'x' }), 'unnamed');
+      assert.deepEqual([unnamed.status, unnamed.body.id, unnamed.body.error], [400, null, { code: -32602, message: 'Name the tenant with Tenant-Id.' }]);
+      assert.equal(runs.get('shout') ?? 0, before, 'no tenant is picked for the caller');
       const failed = await post(rpc('shout', { text: 'x' }), 'throws');
       assert.deepEqual([failed.status, failed.body.error], [500, { code: -32603, message: MASKED_MESSAGE }]);
     });
@@ -270,7 +278,7 @@ describe('the JSON-RPC surface', () => {
     });
 
     it('takes a smaller limit from its options', async () => {
-      const small = await serveSurface({ runner: await createRunner(db.connect(ROLES.service), logger), authenticate: auth.authenticate, logger, maxRequestBodySize: 64 });
+      const small = await serveSurface({ runner: await createRunner(db.connect(ROLES.service)), authenticate: auth.authenticate, logger, maxRequestBodySize: 64 });
       try {
         assert.equal((await rpcPost(small.url, 'member', rpc('shout', { text: 'ok' }, 1))).status, 200);
         const big = await rpcPost(small.url, 'member', rpc('shout', { text: 'x'.repeat(100) }, 1));

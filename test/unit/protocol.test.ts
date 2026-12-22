@@ -17,12 +17,11 @@ let inFlight = 0;
 let maxInFlight = 0;
 
 const runner = {
-  schema,
-  operations: [
+  service: { schema, operations: [
     { name: 'add', kind: 'query', responseDocument: 'query add($a: Int!, $b: Int) { add(a: $a, b: $b) }' },
     { name: 'slow', kind: 'query', responseDocument: 'query slow($label: String!) { slow(label: $label) }' },
     { name: 'bump', kind: 'mutation', responseDocument: 'mutation bump { bump }' },
-  ],
+  ] },
   async execute(request: { operationName?: string | null; variables?: Record<string, unknown> | null }) {
     const name = request.operationName!;
     executed.push(name === 'slow' ? `slow:${request.variables?.['label']}` : name);
@@ -30,16 +29,22 @@ const runner = {
     maxInFlight = Math.max(maxInFlight, inFlight);
     await new Promise((resolve) => setTimeout(resolve, name === 'slow' ? 15 : 0));
     inFlight--;
-    if (name === 'add') return { data: { add: Number(request.variables?.['a']) + Number(request.variables?.['b'] ?? 0) } };
-    if (name === 'slow') return { data: { slow: String(request.variables?.['label']) } };
-    return { data: { bump: 1 } };
+    const ok = (result: unknown) => ({ outcome: 'ok', result, response: { data: { [name]: result } } });
+    if (name === 'add') {
+      if (typeof request.variables?.['a'] !== 'number') return { outcome: 'badInput', message: 'a must be a number.', response: {} };
+      return ok(Number(request.variables['a']) + Number(request.variables?.['b'] ?? 0));
+    }
+    if (name === 'slow') return ok(String(request.variables?.['label']));
+    return ok(1);
   },
 } as unknown as CommandRunner;
 
-const authenticate = async (headers: { get(name: string): string | null }) =>
-  headers.get('authorization') === 'Bearer ok'
-    ? ({ ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] } as never)
-    : ({ ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' } as never);
+const authenticate = async (headers: { get(name: string): string | null }) => {
+  const auth = headers.get('authorization');
+  if (auth === 'Bearer ok') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] } as never;
+  if (auth === 'Bearer one-left') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: ['t'] } as never;
+  return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' } as never;
+};
 
 describe('JSON-RPC 2.0 over HTTP', () => {
   let server: Listening;
@@ -196,6 +201,15 @@ describe('JSON-RPC 2.0 over HTTP', () => {
       }
       const notAcceptable = await post(rpc('bump'), { accept: 'text/html' });
       assert.deepEqual([notAcceptable.status, notAcceptable.body.error.code], [406, -32602]);
+    });
+
+    it('refuses a request that names no tenant as bad input, even when only one is offered, and runs nothing', async () => {
+      executed.length = 0;
+      const { status, headers, body } = await rpcPost(server.url, 'one-left', rpc('bump', undefined, 1));
+      assert.equal(status, 400);
+      assert.equal(headers.get('connection'), 'close');
+      assert.deepEqual(body, { jsonrpc: '2.0', id: null, error: { code: -32602, message: 'Name the tenant with Tenant-Id.' } });
+      assert.deepEqual(executed, []);
     });
 
     it('answers 500 with nothing about it when the token check throws', async () => {

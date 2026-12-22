@@ -1,22 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { parse, type DocumentNode, type GraphQLField } from 'graphql';
-import {
-  MASKED_MESSAGE,
-  NOT_FOUND_MESSAGE,
-  NOT_FOUND_TYPENAME,
-  consoleLogger,
-  errorDetails,
-  neverThrowingLogger,
-  outcomeCode,
-  outcomeOf,
-  responseShape,
-  withLinksAsIds,
-  type CommandRunner,
-  type Logger,
-  type OperationInfo,
-  type ResponseShape,
-} from 'graphql-command-runner';
-import { callerOrRefusal, type Authenticate, type Caller } from 'jwt-tenant-auth';
+import type { GraphQLField } from 'graphql';
+import { OUTCOME_CODES, type CommandRunner, type ExecuteResult, type OperationDescription } from 'graphql-command-runner';
+import { callerOrRefusal, type Caller, type FailureLogger, type TokenCheck } from 'jwt-tenant-auth';
 import {
   DEFAULT_MAX_REQUEST_BODY_SIZE,
   admitRequest,
@@ -33,11 +18,17 @@ import {
 export const JSON_RPC_PATH = '/jsonrpc';
 export const DEFAULT_MAX_BATCH_SIZE = 20;
 
+/** The message every unexpected failure gets, and nothing else. */
+export const MASKED_MESSAGE = 'Unexpected error.';
+
 /** The token check's `authenticate`, from jwt-tenant-auth. The surface verifies no tokens itself. */
-export type { Authenticate };
+export type Authenticate = TokenCheck['authenticate'];
 
 /** What the surface needs of the command runner. */
-export type Runner = Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
+export type Runner = Pick<CommandRunner, 'service' | 'execute'>;
+
+/** Where the surface logs its own failures. One that throws is ignored. */
+export type Logger = FailureLogger;
 
 export interface JsonRpcSurfaceOptions {
   runner: Runner;
@@ -57,10 +48,9 @@ export interface JsonRpcSurface {
 }
 
 interface Method {
-  info: OperationInfo;
-  field: GraphQLField<unknown, unknown>;
-  document: DocumentNode;
-  shape: ResponseShape;
+  info: OperationDescription;
+  /** Every argument it takes, `idempotencyKey` included where the served schema adds it. */
+  argumentNames: ReadonlySet<string>;
 }
 
 type Id = string | number | null;
@@ -77,8 +67,8 @@ const INVALID_REQUEST = -32600;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
 // A request the surface can't take at all (method, media type, Accept, size) is bad input, as the outcome table has it.
-const BAD_INPUT = outcomeCode('badInput', 'jsonrpc') as number;
-const INTERNAL_ERROR = -32603;
+const BAD_INPUT = OUTCOME_CODES.badInput.jsonrpc;
+const INTERNAL_ERROR = OUTCOME_CODES.internal.jsonrpc;
 
 
 /**
@@ -88,8 +78,8 @@ const INTERNAL_ERROR = -32603;
 export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSurface {
   const problems: string[] = [];
   const runner = options?.runner;
-  if (!runner?.schema || !Array.isArray(runner.operations) || typeof runner.execute !== 'function') {
-    problems.push('runner must be a command runner with a schema, operations and execute');
+  if (!runner?.service?.schema || !Array.isArray(runner.service.operations) || typeof runner.execute !== 'function') {
+    problems.push('runner must be a command runner, with its service and execute');
   }
   if (typeof options?.authenticate !== 'function') problems.push('authenticate must be a function');
   const limit = options?.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
@@ -99,13 +89,14 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
   if (problems.length) throw new TypeError(`The JSON-RPC surface can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
 
   const { authenticate } = options;
-  const logger = neverThrowingLogger(options.logger ?? consoleLogger);
+  const logger = neverThrowing(options.logger ?? console);
   const methods = new Map<string, Method>();
-  for (const info of runner.operations) {
-    const root = info.kind === 'query' ? runner.schema.getQueryType() : runner.schema.getMutationType();
+  const { schema } = runner.service;
+  for (const info of runner.service.operations) {
+    const root = info.kind === 'query' ? schema.getQueryType() : schema.getMutationType();
     const field = root?.getFields()[info.name] as GraphQLField<unknown, unknown> | undefined;
     if (!field) throw new TypeError(`The JSON-RPC surface can't start: the schema has no ${info.kind} ${info.name}`);
-    methods.set(info.name, { info, field, shape: responseShape(runner.schema, info.responseDocument), document: parse(info.responseDocument) });
+    methods.set(info.name, { info, argumentNames: new Set(field.args.map((arg) => arg.name)) });
   }
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -124,7 +115,7 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       maxBodySize: limit,
       tooLarge: () => refusal(413, BAD_INPUT, 'The request body is too large.'),
       // The generic answer a failure outside an operation gets.
-      failure: { status: 500, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: MASKED_MESSAGE }) },
+      failure: refusal(500, INTERNAL_ERROR, MASKED_MESSAGE),
     }).catch((error: unknown) => {
       // admitRequest has answered with `failure` and closed: only the log is left.
       logger.error('the JSON-RPC surface failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
@@ -154,13 +145,24 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     return replies.length === 0 ? send(res, 204) : send(res, 200, replies);
   }
 
-  /** The caller, or undefined once a refusal has been answered. */
+  /** The caller, or the refusal to answer with. */
   async function checkToken(req: IncomingMessage): Promise<{ caller: Caller } | Refusal> {
     const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
     if (result.ok) return { caller: result.caller };
-    if (result.outcome === 'internal') return refusal(500, INTERNAL_ERROR, MASKED_MESSAGE);
-    const status = outcomeCode(result.outcome, 'rest') as number;
-    return refusal(status, outcomeCode(result.outcome, 'jsonrpc') as number, result.message, status === 401 ? { 'www-authenticate': 'Bearer' } : {});
+    switch (result.outcome) {
+      case 'unauthenticated':
+        return refusal(401, OUTCOME_CODES.unauthenticated.jsonrpc, result.message, { 'www-authenticate': 'Bearer' });
+      case 'notAllowed':
+        return refusal(OUTCOME_CODES.notAllowed.rest, OUTCOME_CODES.notAllowed.jsonrpc, result.message);
+      // A call can't name its tenant anywhere but the Tenant-Id header, so a token that
+      // lists several tenants and marks no default is bad input here. No tenant is
+      // ever picked for the caller, even when only one is offered.
+      case 'badInput':
+      case 'tenantNotNamed':
+        return refusal(OUTCOME_CODES.badInput.rest, BAD_INPUT, result.message);
+      default:
+        return refusal(500, INTERNAL_ERROR, MASKED_MESSAGE);
+    }
   }
 
   /** The reply to one call, or undefined for a notification. */
@@ -191,26 +193,32 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
     if (!method) return errorReply(id, METHOD_NOT_FOUND, 'No operation has that name.');
     if (Array.isArray(params)) return errorReply(id, INVALID_PARAMS, 'Params are given by name, as an object.');
     const variables = (params ?? {}) as Record<string, unknown>;
-    const names = new Set(method.field.args.map((arg) => arg.name));
     for (const key of Object.keys(variables)) {
-      if (!names.has(key)) return errorReply(id, INVALID_PARAMS, `${JSON.stringify(key.slice(0, 64))} is not an argument this operation takes.`);
+      if (!method.argumentNames.has(key)) return errorReply(id, INVALID_PARAMS, `${JSON.stringify(key.slice(0, 64))} is not an argument this operation takes.`);
     }
 
-    const result = await runner.execute({ document: method.document, variables, operationName: method.info.name, caller });
-    const outcome = outcomeOf(result, method.info);
-    const payload = result.data?.[method.info.name];
-    if (outcome === undefined) return { jsonrpc: '2.0', id, result: withLinksAsIds(method.shape, payload) };
-    const code = outcomeCode(outcome, 'jsonrpc') as number;
-    if (result.errors?.length) return errorReply(id, code, result.errors[0]!.message);
-    if (outcome === 'notFound' && payload === null) {
-      const data = { errors: [{ __typename: NOT_FOUND_TYPENAME, message: NOT_FOUND_MESSAGE }] };
-      return errorReply(id, code, NOT_FOUND_MESSAGE, data);
+    const result = await runner.execute({ document: method.info.responseDocument, variables, operationName: method.info.name, caller });
+    return replyTo(id, result);
+  }
+
+  /** A call's reply, from how it ended: the runner's `result` unchanged, or the outcome's code. */
+  function replyTo(id: Id, result: ExecuteResult): Reply {
+    switch (result.outcome) {
+      case 'ok':
+        return { jsonrpc: '2.0', id, result: result.result };
+      case 'notFound':
+      case 'declaredError': {
+        // The payload itself, so a caller branches on __typename; a not-found entity has no payload, only its NotFound.
+        const data = result.result ?? { errors: result.errors };
+        return errorReply(id, OUTCOME_CODES[result.outcome].jsonrpc, result.errors[0].message, data);
+      }
+      case 'badInput':
+      case 'missingScope':
+      case 'notAllowed':
+        return errorReply(id, OUTCOME_CODES[result.outcome].jsonrpc, result.message);
+      default:
+        return errorReply(id, INTERNAL_ERROR, MASKED_MESSAGE);
     }
-    if (outcome === 'notFound' || outcome === 'declaredError') {
-      const data = withLinksAsIds(method.shape, payload) as { errors?: { message?: string }[] };
-      return errorReply(id, code, data.errors?.[0]?.message ?? 'The operation declared an error.', data);
-    }
-    return errorReply(id, INTERNAL_ERROR, MASKED_MESSAGE);
   }
 
   return {
@@ -228,6 +236,32 @@ export function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSur
       }
     },
   };
+}
+
+/** A logger that never throws, whatever the one given does. */
+function neverThrowing(logger: Logger): Logger {
+  return {
+    error(message, details) {
+      try {
+        logger.error(message, details);
+      } catch {}
+    },
+    warn(message, details) {
+      try {
+        logger.warn(message, details);
+      } catch {}
+    },
+  };
+}
+
+/** What is logged of an error: its class, message, code and stack, and its causes, at most five deep. */
+function errorDetails(error: unknown, depth = 0): Record<string, unknown> {
+  if (!(error instanceof Error)) return { type: typeof error };
+  const details: Record<string, unknown> = { name: error.name, message: error.message, stack: error.stack };
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string') details['code'] = code;
+  if (error.cause !== undefined && depth < 5) details['cause'] = errorDetails(error.cause, depth + 1);
+  return details;
 }
 
 function errorReply(id: Id, code: number, message: string, data?: unknown): Reply {

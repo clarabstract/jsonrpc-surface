@@ -42,8 +42,8 @@ mounts.push(rpc);
 function createJsonRpcSurface(options: JsonRpcSurfaceOptions): JsonRpcSurface;
 
 interface JsonRpcSurfaceOptions {
-  runner: Pick<CommandRunner, 'schema' | 'operations' | 'execute'>;
-  authenticate: (headers: RequestHeaders) => Promise<AuthenticateResult>;
+  runner: Pick<CommandRunner, 'service' | 'execute'>;
+  authenticate: TokenCheck['authenticate'];
   maxRequestBodySize?: number;
   maxBatchSize?: number;
   logger?: Logger;
@@ -66,9 +66,9 @@ it is, explicit nulls included. No params means no arguments. The
 ordinary param. Values use the framework's wire forms (IDs, dates,
 date-times, decimals) as on every surface.
 
-The result is the operation's generated response, with each link to another
-entity as that entity's bare ID (a list of links as a list of IDs); fields
-that take arguments aren't there.
+The result is the runner's `result`, sent unchanged: every field of the
+operation's response shape in wire form, with each link to another entity as
+that entity's bare ID (a list of links as a list of IDs).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"addNote","params":{"body":"hi","colour":"RED","folderId":"01..."}}
@@ -92,10 +92,10 @@ message, ...fields }] }`), so a caller branches on `__typename`.
 | Body isn't valid UTF-8 JSON | -32700 |
 | Not a valid call (not an object, `jsonrpc` not `"2.0"`, `method` not a string, `id` not a string, number or null, `params` present but not an object or array); an empty batch; a batch over the cap | -32600 |
 | Unknown method | -32601 |
-| A request the surface can't take (HTTP 405, 406, 415, 413); params by position, a param the operation doesn't take, or bad input (malformed value, missing argument, a handler's `badInput`) | -32602 |
+| A request the surface can't take (HTTP 405, 406, 415, 413); a `Tenant-Id` header that isn't an ID, or a request naming no tenant when the token marks no default and the token check can't choose one (HTTP 400); params by position, a param the operation doesn't take, or bad input (malformed value, missing argument, a handler's `badInput`) | -32602 |
 | Not found: a well-formed ID that matches nothing, or a declared `NotFound` | -32004 |
 | A declared error in the payload | -32009 |
-| A role or scope not allowed | -32003 |
+| A role or scope not allowed, or a tenant the token doesn't list | -32003 |
 | An unexpected failure | -32603, `Unexpected error.` and nothing else |
 | No valid token | 401 |
 
@@ -106,7 +106,7 @@ can't be known to be one); a valid notification that fails gets nothing.
 **HTTP.** JSON-RPC results and errors are `200`. Refusals before the body is
 read carry the HTTP status that names the reason and a JSON-RPC error body
 with a null id (code -32602, bad input, for 405, 406, 415 and 413): the token check's (401 with `WWW-Authenticate: Bearer`; its
-bad-input and not-allowed refusals are 400 and 403; its failure 500), 405 with `Allow: POST`, 406 (an `Accept` that
+bad-input and tenant-not-named refusals are 400 with -32602, its not-allowed 403 with -32003; its failure 500), 405 with `Allow: POST`, 406 (an `Accept` that
 rules out JSON), 415 (not `application/json`, or a charset other than
 UTF-8), 413. These carry `Connection: close` and the socket is closed once
 the answer is written (`answerAndClose` from
@@ -114,7 +114,7 @@ the answer is written (`answerAndClose` from
 and every header check. Requests pipelined on one connection are taken in
 turn. That order (turn, checks, refusal or `100 Continue`, then the body) is
 node-http-refusal's `admitRequest`, called with the surface's checks. A token check that throws is logged by
-jwt-tenant-auth's `logAuthenticateFailure`.
+jwt-tenant-auth's `callerOrRefusal`.
 
 ## Batches
 
@@ -141,23 +141,33 @@ batch cap, and runs one call at a time.
 - The batch cap is an option, default 20; the plan gives no number.
 - Calls in a batch run sequentially.
 - Result and error shapes follow the REST surface: a declared error's `data`
-  is the payload, a not-found query's is `{ errors: [{ __typename: 'NotFound', message }] }`.
+  is the runner's `result` (the payload); a not-found entity's, which has no
+  payload, is `{ errors }` with the runner's one `NotFound`. The message is the
+  first declared error's.
+- A token that lists several tenants and marks no default, when the request
+  names none, is refused whole as bad input (400, -32602) before the body is
+  read: a JSON-RPC call has nowhere but the `Tenant-Id` header to name its
+  tenant. The surface never picks one for the caller, even when only one is
+  offered, and doesn't send the token's tenants back.
 - Unknown param names are refused as -32602 (as REST refuses unknown keys).
 - The token check's refusals use the REST statuses (401/400/403/500) with the
   `jsonrpc` code in the body; the runner's table gives 401 as the code for
   unauthenticated.
-- Which types are entities (so which fields are links) is decided by the
-  runner's rule: a result is the runner's `withLinksAsIds` of its
-  `responseShape`, as on REST. A null result is not found only when the
-  operation's result is a nullable entity; any other null is a result of `null`.
+- Which fields are links, and when a null is not found, is the runner's to
+  say: the surface sends its `result` and `outcome` as they are. A null result
+  is not found only when the operation's result is a nullable entity; any
+  other null is a result of `null`.
 
 ## Shared with the other surfaces
 
 The HTTP helpers (headers, path, media type, Accept, the bounded body read,
 answering and closing, taking requests in turn) are node-http-refusal's; the
-response shape and the logger helpers are graphql-command-runner's. Test
+outcome codes are graphql-command-runner's `OUTCOME_CODES`. A failed
+operation is logged by the runner (`logFailure`); the surface's `logger` only
+gets failures outside an operation, and the token check's, through
+jwt-tenant-auth's `callerOrRefusal`. Test
 support (`cluster.ts`, `http.ts`, `memory-logger.ts`, fixtures) is still
-copied from rest-surface's tests.
+copied from rest-surface's and graphql-command-runner's tests.
 
 ## Tests
 

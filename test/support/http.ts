@@ -2,7 +2,7 @@ import net from 'node:net';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
-import { newWireId } from 'graphql-command-runner';
+import { newWireId } from './ids.ts';
 import { createJsonRpcSurface, type JsonRpcSurface, type JsonRpcSurfaceOptions } from '../../src/index.ts';
 
 export interface Listening {
@@ -148,8 +148,9 @@ export interface TestCaller {
 /**
  * A stand-in for jwt-tenant-auth's `authenticate`, reading only the
  * Authorization header: `member`, `admin` and `neighbour` (a member of
- * another tenant) are callers; `two-tenants` and `other-tenant` get the
- * badInput and notAllowed refusals; `throws` is a fault of the token check.
+ * another tenant) are callers; `bad-tenant-header` and `other-tenant` get the
+ * badInput and notAllowed refusals; `unnamed` lists two tenants, marks no
+ * default and names none; `throws` is a fault of the token check.
  */
 export function testAuthenticate(serviceName: string) {
   const scopes = [`${serviceName}:read`, `${serviceName}:write`];
@@ -165,7 +166,8 @@ export function testAuthenticate(serviceName: string) {
     calls++;
     const token = /^Bearer (\S+)$/.exec(headers.get('authorization') ?? '')?.[1];
     if (token === 'throws') throw new Error('issuer keys unavailable');
-    if (token === 'two-tenants') return { ok: false, outcome: 'badInput', message: 'Name the tenant with Tenant-Id.' };
+    if (token === 'bad-tenant-header') return { ok: false, outcome: 'badInput', message: 'Name the tenant with Tenant-Id.' };
+    if (token === 'unnamed') return { ok: false, outcome: 'tenantNotNamed', message: 'Name the tenant with Tenant-Id.', tenants: [home, newWireId()] };
     if (token === 'other-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token does not list that tenant.' };
     const caller = token ? callers.get(token) : undefined;
     if (caller) return { ok: true, caller, tenants: [caller.tenantId] };

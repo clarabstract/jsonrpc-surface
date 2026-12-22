@@ -182,6 +182,8 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su('postgres');
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
+    // Every login may make temporary tables unless this is taken back, and pg-tenant-guard refuses one that can.
+    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }

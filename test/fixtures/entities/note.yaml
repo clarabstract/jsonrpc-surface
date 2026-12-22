@@ -1,0 +1,18 @@
+format: https://github.com/clarabstract/spec-component/blob/v0.3/references/entity-spec-format.md
+entity: note
+description: >
+  A short text filed in a folder. It exists to exercise the surface.
+properties:
+  body:
+    type: long-text
+    required: true
+  colour:
+    type: one-of
+    values: [red, blue]
+    required: true
+  folder:
+    type: entities.folder
+    required: true
+  also-in:
+    meaning: other folders the note is also filed in
+    type: short-text

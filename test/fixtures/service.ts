@@ -1,14 +1,16 @@
 // The test service: folders and notes in a household, run by the real
 // command runner against the test cluster's Postgres. Handlers never name
 // the tenant: the tables' defaults and policies supply it.
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Sql, TransactionSql } from 'postgres';
-import { IDEMPOTENCY_KEY_TABLE_SQL, badInput, createCommandRunner, declaredError, loadTypeDefs, newId, type CommandRunner, type Handler } from 'graphql-command-runner';
+import { BadInputError, IDEMPOTENCY_KEY_TABLE_SQL, createCommandRunner, newId, type CommandRunner, type FailureRecord, type Handler } from 'graphql-command-runner';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const SCHEMA_FILES = [path.join(here, 'framework.graphql'), path.join(here, 'schema.graphql')];
 export const SERVICE_NAME = 'notes';
+const SCHEMA = fs.readFileSync(path.join(here, 'schema.graphql'), 'utf8');
+const ENTITY_SPECS = fs.readdirSync(path.join(here, 'entities')).map((file) => fs.readFileSync(path.join(here, 'entities', file), 'utf8'));
 
 export function migration(serviceLogin: string): string {
   return `
@@ -37,7 +39,8 @@ ALTER TABLE note FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_wall ON note AS RESTRICTIVE USING (tenant_id = current_setting('app.tenant_id')::uuid);
 CREATE POLICY anyone_inside ON note USING (true);
 GRANT SELECT, INSERT, UPDATE, DELETE ON folder, note TO ${serviceLogin};
-${IDEMPOTENCY_KEY_TABLE_SQL.replaceAll(':service_login', serviceLogin)}
+${IDEMPOTENCY_KEY_TABLE_SQL}
+GRANT SELECT, INSERT, UPDATE ON idempotency_key TO ${serviceLogin};
 `;
 }
 
@@ -51,17 +54,14 @@ interface NoteRow {
 
 const NOTE_COLUMNS = 'id, body, colour, folder_id, also_in';
 
-// The runner checks a result against the whole schema type, so each linked
-// folder is loaded in full even though only its ID is sent.
-async function toNote(tx: TransactionSql, row: NoteRow) {
-  const folders = await tx<{ id: string; name: string }[]>`select id, name from folder where id = any(${[row.folder_id, ...row.also_in]}::uuid[])`;
-  const folder = (id: string) => folders.find((f) => f.id === id)!;
-  return { id: row.id, body: row.body, colour: row.colour, folder: folder(row.folder_id), alsoIn: row.also_in.map(folder), excerpt: row.body.slice(0, 3) };
+// A link is given as the linked folder's ID.
+function toNote(row: NoteRow) {
+  return { id: row.id, body: row.body, colour: row.colour, folder: row.folder_id, alsoIn: row.also_in };
 }
 
 async function noteById(tx: TransactionSql, id: string) {
   const [row] = await tx.unsafe<NoteRow[]>(`select ${NOTE_COLUMNS} from note where id = $1`, [id]);
-  return row ? toNote(tx, row) : null;
+  return row ? toNote(row) : null;
 }
 
 /** How many times each handler ran. */
@@ -84,13 +84,13 @@ const handlers: Record<string, Handler> = {
   },
   async notes({ tx }) {
     const rows = await tx.unsafe<NoteRow[]>(`select ${NOTE_COLUMNS} from note order by id`);
-    return Promise.all(rows.map((row) => toNote(tx, row)));
+    return rows.map(toNote);
   },
   adminReport() {
     return 'all good';
   },
   refuse() {
-    throw badInput('That text is refused.');
+    throw new BadInputError('That text is refused.');
   },
   explode() {
     throw new Error('secret internal detail: /srv/app/handler.ts line 42');
@@ -105,7 +105,7 @@ const handlers: Record<string, Handler> = {
   },
   async addNote({ tx, args }) {
     const [folder] = await tx`select id from folder where id = ${args.folderId}`;
-    if (!folder) return { note: null, errors: [declaredError('NotFound', { message: 'No folder has that ID.' })] };
+    if (!folder) return { note: null, errors: [{ __typename: 'NotFound', message: 'No folder has that ID.' }] };
     const id = newId();
     const inserted = await tx`
       insert into note (id, body, colour, folder_id, also_in)
@@ -113,13 +113,13 @@ const handlers: Record<string, Handler> = {
       on conflict do nothing returning id`;
     if (inserted.length === 0) {
       const [existing] = await tx.unsafe<NoteRow[]>(`select ${NOTE_COLUMNS} from note where body = $1`, [args.body]);
-      return { note: null, errors: [declaredError('BodyTaken', { message: 'A note with that body exists.', note: await toNote(tx, existing!) })] };
+      return { note: null, errors: [{ __typename: 'BodyTaken', message: 'A note with that body exists.', note: toNote(existing!) }] };
     }
     return { note: await noteById(tx, id) };
   },
   async renameFolder({ tx, args }) {
     const [row] = await tx`update folder set name = ${args.name} where id = ${args.id} returning id, name`;
-    if (!row) return { folder: null, errors: [declaredError('NotFound', { message: 'No folder has that ID.' })] };
+    if (!row) return { folder: null, errors: [{ __typename: 'NotFound', message: 'No folder has that ID.' }] };
     return { folder: row };
   },
 };
@@ -134,6 +134,16 @@ const counted = Object.fromEntries(
   ]),
 );
 
-export async function createRunner(sql: Sql, logger?: { error(m: string, d?: unknown): void; warn(m: string, d?: unknown): void }): Promise<CommandRunner> {
-  return createCommandRunner({ typeDefs: await loadTypeDefs(SCHEMA_FILES), handlers: counted, sql, serviceName: SERVICE_NAME, ...(logger ? { logger } : {}) });
+/** Every failure the runners logged. */
+export const failures: FailureRecord[] = [];
+
+export function createRunner(sql: Sql): Promise<CommandRunner> {
+  return createCommandRunner({
+    name: SERVICE_NAME,
+    schema: SCHEMA,
+    entitySpecs: ENTITY_SPECS,
+    handlers: counted,
+    sql,
+    logFailure: (failure) => failures.push(failure),
+  });
 }
