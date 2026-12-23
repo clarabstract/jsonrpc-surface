@@ -2,6 +2,7 @@ format: https://github.com/clarabstract/spec-component/blob/v0.3/references/enti
 entity: note
 description: >
   A short text filed in a folder. It exists to exercise the surface.
+label: "{properties.body}"
 properties:
   body:
     type: long-text

@@ -2,6 +2,7 @@ format: https://github.com/clarabstract/spec-component/blob/v0.3/references/enti
 entity: folder
 description: >
   A named place notes are filed in. It exists to exercise the surface.
+label: "{properties.name}"
 properties:
   name:
     type: short-text
